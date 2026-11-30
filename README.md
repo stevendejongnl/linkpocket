@@ -2,6 +2,12 @@
 
 A floating network tester that looks like a handheld device. A log terminal is attached at the right side.
 
+![Autotest result with the log terminal](docs/screenshots/autotest.png)
+
+![List of nearby Wi-Fi networks](docs/screenshots/wifi.png)
+
+The screenshots show example data.
+
 ```bash
 ./linkpocket.py                 # test the wired and Wi-Fi ports
 ./linkpocket.py --iface wlp3s0  # test only this interface
