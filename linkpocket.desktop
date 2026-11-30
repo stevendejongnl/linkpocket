@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=LinkPocket
+GenericName=Network Tester
+Comment=Handheld-style tester for cable and Wi-Fi links
+Exec=linkpocket
+Icon=linkpocket
+Terminal=false
+Categories=Network;
+Keywords=network;cable;ethernet;wifi;ping;iperf;
+StartupWMClass=linkpocket
