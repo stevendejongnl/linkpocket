@@ -48,15 +48,17 @@ class LogPanel(QWidget):
             "background:#05090a; color:#9fe8b0; border:0; font:11px 'JetBrains Mono', monospace;")
         layout.addWidget(title)
         layout.addWidget(self.view)
+        self.port = None  # the selected port, recorded with each line in the file
         LOG.parent.mkdir(parents=True, exist_ok=True)
 
     def write(self, kind: str, text: str):
         stamp = time.strftime("%H:%M:%S")
-        prefix = {"cmd": "$ ", "result": "» "}.get(kind, "")
+        prefix = {"cmd": "$ ", "result": "» ", "detail": "· "}.get(kind, "")
         self.view.appendPlainText(f"{stamp}  {prefix}{text}")
         self.view.moveCursor(QTextCursor.MoveOperation.End)
         with LOG.open("a") as handle:
-            record = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "kind": kind, "text": text}
+            record = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "kind": kind, "port": self.port,
+                      "text": text}
             handle.write(json.dumps(record) + "\n")
 
     def paintEvent(self, event):
@@ -73,8 +75,9 @@ class Tester(QWidget):
         self.setFixedSize(400, 740)
         self.log = log
         self.config = load_config()
-        self.interfaces = [iface] if iface else core.wired_interfaces() + core.wireless_interfaces()
-        self.index = 0
+        self.fixed = iface  # --iface: this is the only port
+        self.iface = core.default_port(core.ports(self.available()))
+        self.listed: list[dict] = []  # the ports that the PORT page shows
         self.process = None
         self.generation = 0  # increments on STOP, so that old callbacks do nothing
         self.rows: list[tuple[str, str, str]] = []
@@ -82,18 +85,21 @@ class Tester(QWidget):
         self.verdicts: list[str] = []
         self.last_up = None
         self.baseline = core.counters(self.iface) if self.iface else {}
+        self.started = None  # time and counters at the start of the current test
+        self.log.port = self.iface
         self._build()
         self.timer = QTimer(self, interval=1000, timeout=self.refresh_status)
         self.timer.start()
         self.refresh_status()
         self.log.write("result", f"ready. port: {self.iface or 'none'}")
+        self.log_details()
         self.show_rows("READY",[("Press a key", "", "dim"), ("1-5", "single test", "dim"),
                                  ("6", "autotest", "dim"), ("7", "Wi-Fi nearby", "dim"),
-                                 ("PORT", "wired / Wi-Fi", "dim")])
+                                 ("PORT", "choose a port", "dim")])
 
-    @property
-    def iface(self) -> str | None:
-        return self.interfaces[self.index] if self.interfaces else None
+    def available(self) -> list[str]:
+        """Read the list each time: a dock or a dongle can come and go."""
+        return [self.fixed] if self.fixed else core.wired_interfaces() + core.wireless_interfaces()
 
     # ---- layout ---------------------------------------------------------
 
@@ -140,6 +146,7 @@ class Tester(QWidget):
         self.pages = QStackedWidget()
         self.pages.addWidget(self.screen)
         self.pages.addWidget(self._settings_page())
+        self.pages.addWidget(self._ports_page())
         inside.addWidget(self.pages)
         grid.addWidget(bezel, 1, 0, 1, 6)
         grid.setRowStretch(1, 1)
@@ -149,7 +156,7 @@ class Tester(QWidget):
 
         keys = [("1 LINK", self.test_link), ("2 PING", self.test_ping), ("3 SPEED", self.test_speed),
                 ("4 ERRORS", self.test_errors), ("5 SCAN", self.test_scan), ("6 AUTO", self.autotest),
-                ("7 WIFI", self.test_wifi), ("PORT", self.next_port), ("SETTINGS", self.show_settings),
+                ("7 WIFI", self.test_wifi), ("PORT", self.show_ports), ("SETTINGS", self.show_settings),
                 ("STOP", self.stop), ("CLEAR", self.clear), ("▲", lambda: self.scroll(-1)), ("▼", lambda: self.scroll(1))]
         shortcuts = ["1", "2", "3", "4", "5", "6", "7", "P", "S", "Esc", "C", "Up", "Down"]
         for number, ((text, action), shortcut) in enumerate(zip(keys, shortcuts)):
@@ -213,6 +220,26 @@ class Tester(QWidget):
         form.addWidget(save, 11, 1)
         return page
 
+    def _ports_page(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("ports")
+        page.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        page.setStyleSheet(
+            "QWidget#ports { background:#0a1a24; }"
+            "QLabel { color:#ffd23f; font:bold 13px monospace; }"
+            "QPushButton { background:#17313f; color:#e8f1f5; font:12px monospace; text-align:left;"
+            " border:1px solid #2f5266; border-radius:6px; padding:8px; }"
+            "QPushButton:checked { border:2px solid #ffd23f; }")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(11, 11, 11, 11)
+        layout.setSpacing(6)
+        layout.addWidget(QLabel("SELECT PORT"))
+        self.port_buttons = QVBoxLayout()
+        self.port_buttons.setSpacing(6)
+        layout.addLayout(self.port_buttons)
+        layout.addStretch()
+        return page
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -230,6 +257,17 @@ class Tester(QWidget):
     # ---- screen ---------------------------------------------------------
 
     def refresh_status(self):
+        names = self.available()
+        if not self.fixed and self.iface not in names:
+            if self.iface:
+                self.log.write("result", f"{self.iface}: port removed")
+            if new := core.default_port(core.ports(names)):
+                self.select(new)
+                return
+            self.stop()
+            self.iface = self.log.port = None
+        if self.pages.currentIndex() == 2:
+            self.list_ports()
         if not self.iface:
             self.status.setText("NO NETWORK PORT FOUND")
             return
@@ -244,6 +282,7 @@ class Tester(QWidget):
         self.status.setText(f"<span style='color:{led}'>●</span> {self.iface}  {state} {speed}{busy}")
         if self.last_up is not None and info["up"] != self.last_up:
             self.log.write("result", f"{self.iface}: link {'UP ' + speed if info['up'] else 'DOWN'}")
+            self.log_details()
         self.last_up = info["up"]
 
     def show_rows(self, title: str, rows=None):
@@ -279,6 +318,27 @@ class Tester(QWidget):
     def scroll(self, direction: int):
         bar = self.screen.verticalScrollBar()
         bar.setValue(bar.value() + direction * 80)
+
+    # ---- log ------------------------------------------------------------
+
+    def log_details(self):
+        if self.iface and (core.SYS_NET / self.iface).exists():
+            for line in core.details(self.iface):
+                self.log.write("detail", line)
+
+    def snapshot(self) -> dict:
+        return core.counters(self.iface) | core.traffic(self.iface)
+
+    def finish(self):
+        """Log the duration of the test and each counter, with the increase during the test."""
+        if not self.started:
+            return
+        (start, before), self.started = self.started, None
+        self.log.write("detail", f"duration: {time.monotonic() - start:.1f} s")
+        if not (core.SYS_NET / self.iface).exists():
+            return
+        for name, value in self.snapshot().items():
+            self.log.write("detail", f"{name}: {value} ({value - before.get(name, 0):+d})")
 
     # ---- processes ------------------------------------------------------
 
@@ -328,6 +388,7 @@ class Tester(QWidget):
             self.process.kill()
             self.process = None
             self.add_row("STOPPED", "", "dim")
+        self.finish()
 
     def begin(self, title: str) -> dict | None:
         """Stop the current test, clear the screen, and return link data if the link is up."""
@@ -338,12 +399,15 @@ class Tester(QWidget):
         if not self.iface:
             self.add_row("Port", "none found", "bad")
             return None
+        self.log_details()
+        self.log.write("detail", "settings: " + ", ".join(f"{k}={v}" for k, v in self.config.items()))
         info = core.link_info(self.iface)
         if not info["up"]:
             self.add_row("Link", "NO LINK", "bad")
             hint = "Wi-Fi connection" if core.is_wireless(self.iface) else "cable and far end"
             self.add_row("Check", hint, "dim")
             return None
+        self.started = (time.monotonic(), self.snapshot())
         return info
 
     # ---- tests ----------------------------------------------------------
@@ -417,9 +481,7 @@ class Tester(QWidget):
 
         def step(remaining):
             if not remaining:
-                after = core.counters(self.iface)
-                new = sum(after[k] - before[k] for k in after)
-                self.add_row("New errors", str(new), "ok" if new == 0 else "bad")
+                self.new_error_rows("New errors", before)
                 if retries is not None:
                     self.add_row("Radio retries", str(core.tx_retries(self.iface) - retries))
                 then()
@@ -443,27 +505,41 @@ class Tester(QWidget):
 
         step([("Upload", []), ("Download", ["-R"])])
 
+    def new_error_rows(self, label: str, before: dict):
+        faults, dropped = core.counter_increase(before, core.counters(self.iface))
+        total = sum(faults.values())
+        self.add_row(label, str(total), "bad" if total else "ok")
+        for name, new in faults.items():
+            self.add_row("  " + name.replace("_", " "), f"+{new}", "bad")
+        if dropped:
+            self.add_row("  rx dropped", f"+{dropped}  (ignored)", "dim")
+
     def error_rows(self):
         now = core.counters(self.iface)
         for name, value in now.items():
             new = value - self.baseline.get(name, 0)
-            state = "ok" if new == 0 else "bad"
+            state = "dim" if name == "rx_dropped" else "ok" if new == 0 else "bad"
             self.add_row(name.replace("_", " "), f"{value}  (+{new})", state)
         if core.is_wireless(self.iface):
             self.add_row("tx retries", f"{core.tx_retries(self.iface)}  (normal)", "dim")
         self.add_row("(+n)", "since start/PORT", "dim")
 
+    def done(self):
+        self.add_row("Done", "", "dim")
+        self.finish()
+
     def test_link(self):
         if info := self.begin("LINK"):
             self.link_rows(info)
+            self.finish()
 
     def test_ping(self):
         if info := self.begin("PING"):
-            self.ping_steps(info, lambda: self.add_row("Done", "", "dim"))
+            self.ping_steps(info, self.done)
 
     def test_speed(self):
         if self.begin("THROUGHPUT"):
-            self.speed_steps(lambda: self.add_row("Done", "", "dim"))
+            self.speed_steps(self.done)
 
     def test_errors(self):
         self.stop()
@@ -477,6 +553,7 @@ class Tester(QWidget):
             return
         if not info["ip"]:
             self.add_row("Scan", "no IP address", "bad")
+            self.finish()
             return
         hosts = core.scan_hosts(info["ip"])
         iface = self.iface
@@ -487,6 +564,9 @@ class Tester(QWidget):
             for address in found:
                 self.add_row(address, "up")
             self.add_row("Hosts found", str(len(found)), "ok" if found else "warn")
+            for line in core.neighbours(iface):
+                self.log.write("detail", line)
+            self.finish()
 
         # $0 is the interface name. The shell does not parse it as code.
         self.run(["xargs", "-P", "64", "-n", "1", "sh", "-c",
@@ -520,7 +600,9 @@ class Tester(QWidget):
                 mark = "▶ " if net["in_use"] else ""
                 self.add_row(mark + net["ssid"][:20], f"ch{net['channel']}  {net['signal']}%",
                              "ok" if net["in_use"] else "")
-                self.log.write("output", f"{net['freq']} MHz  {net['security']}")
+                used = ", connected" if net["in_use"] else ""
+                self.log.write("detail", f"{net['ssid']}: channel {net['channel']}, {net['freq']} MHz, "
+                                         f"signal {net['signal']}%, {net['security']}{used}")
             self.screen.verticalScrollBar().setValue(0)
 
         self.run(["nmcli", "-t", "-f", "IN-USE,SSID,CHAN,FREQ,SIGNAL,SECURITY", "device", "wifi",
@@ -534,28 +616,59 @@ class Tester(QWidget):
         start = core.counters(self.iface)
 
         def verdict():
-            end = core.counters(self.iface)
-            new = sum(end[k] - start[k] for k in end)
-            self.add_row("Errors in test", str(new), "ok" if new == 0 else "bad")
+            self.new_error_rows("Errors in test", start)
             if "bad" in self.verdicts:
                 self.add_row("RESULT", "FAIL", "bad")
             elif "warn" in self.verdicts:
                 self.add_row("RESULT", "CHECK", "warn")
             else:
                 self.add_row("RESULT", "PASS", "ok")
+            self.finish()
 
         self.link_rows(info)
         self.ping_steps(info, lambda: self.speed_steps(verdict))
 
-    def next_port(self):
-        self.stop()
-        if not self.interfaces:
+    def show_ports(self):
+        """Show the list of ports. Press PORT again to close it."""
+        if self.pages.currentIndex() == 2:
+            self.close_settings()
             return
-        self.index = (self.index + 1) % len(self.interfaces)
+        self.listed = []
+        self.pages.setCurrentIndex(2)
+        self.list_ports()
+
+    def list_ports(self):
+        ports = core.ports(self.available())
+        if ports == self.listed:
+            return
+        self.listed = ports
+        while item := self.port_buttons.takeAt(0):
+            item.widget().hide()
+            item.widget().deleteLater()
+        for port in ports:
+            if not port["up"]:
+                state = "no link"
+            else:
+                speed = f"{port['speed']}M" if port["speed"] else "link"
+                state = f"{speed} · {port['ip'] or 'no address'}"
+            button = QPushButton(f"{port['name']}\n{port['kind']} · {state}", autoDefault=False)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.setCheckable(True)
+            button.setChecked(port["name"] == self.iface)
+            button.clicked.connect(lambda _, name=port["name"]: self.select(name))
+            self.port_buttons.addWidget(button)
+        if not ports:
+            self.port_buttons.addWidget(QLabel("none found"))
+
+    def select(self, name: str):
+        self.stop()
+        self.iface = self.log.port = name
         self.baseline = core.counters(self.iface)
         self.last_up = None
         self.refresh_status()
         self.show_rows("PORT", [("Selected", self.iface, "")])
+        self.log.write("result", f"port: {self.iface}")
+        self.log_details()
 
     # ---- settings -------------------------------------------------------
 

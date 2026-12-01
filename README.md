@@ -28,12 +28,17 @@ Requirements: Python 3, PyQt6, iproute2, iputils, iperf3, iw, NetworkManager (nm
 | 5 SCAN | Ping sweep of the local network (maximum one /24) |
 | 6 AUTO | LINK, PING and SPEED, then PASS, CHECK or FAIL |
 | 7 WIFI | Nearby networks with channel and signal |
-| P PORT | Select the next port |
+| P PORT | Show the available ports and select one |
 | S SETTINGS | iperf3 server, extra ping target, speed test time, ping count |
 | Esc STOP | Stop the current test |
 | C CLEAR | Empty the screen and the log view. The log file stays |
 
 The SPEED test needs `iperf3 -s` on a different machine.
+
+The log also records the port details and settings at the start of a test, the duration, and each counter at the end.
+A Wi-Fi scan records the channel, signal and security of each network. An IP scan records the MAC address of each neighbour, also of hosts that did not answer the ping.
+
+Dropped packets (`rx dropped`) do not cause a FAIL. Linux also counts frames that it ignores on purpose.
 
 This tool cannot find the distance to a cable fault, and it cannot measure PoE or crosstalk.
 These need hardware.

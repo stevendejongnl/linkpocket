@@ -41,6 +41,21 @@ class ParseTests(unittest.TestCase):
     def test_channel(self):
         self.assertEqual([core.channel(f) for f in (2412, 5500, 5955, 2484)], [1, 100, 1, 14])
 
+    def test_dropped_packets_are_not_a_fault(self):
+        before = {"rx_errors": 1, "rx_dropped": 100, "link_changes": 2}
+        self.assertEqual(core.counter_increase(before, before | {"rx_dropped": 124}), ({}, 24))
+        self.assertEqual(core.counter_increase(before, before | {"rx_errors": 4}), ({"rx_errors": 3}, 0))
+
+    def test_default_port_prefers_link_and_gateway(self):
+        def port(name, up, gateway=None):
+            return {"name": name, "up": up, "gateway": gateway}
+
+        ports = [port("built-in", False), port("no-route", True), port("dock", True, "10.0.0.1")]
+        self.assertEqual(core.default_port(ports), "dock")
+        self.assertEqual(core.default_port(ports[:2]), "no-route")
+        self.assertEqual(core.default_port([port("a", False), port("b", False)]), "a")
+        self.assertIsNone(core.default_port([]))
+
     def test_scan_hosts_limits_to_slash_24(self):
         hosts = core.scan_hosts("10.1.2.3/16")
         self.assertEqual((len(hosts), hosts[0]), (253, "10.1.2.1"))

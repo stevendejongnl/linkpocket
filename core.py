@@ -34,6 +34,19 @@ def wireless_interfaces() -> list[str]:
     return sorted(p.name for p in SYS_NET.iterdir() if is_wireless(p.name))
 
 
+def port_kind(iface: str) -> str:
+    if is_wireless(iface):
+        return "Wi-Fi"
+    # A dock or a dongle has its network port on the USB bus.
+    return "USB" if "/usb" in str((SYS_NET / iface / "device").resolve()) else "built-in"
+
+
+def default_port(ports: list[dict]) -> str | None:
+    """Prefer a port with a link and a gateway. Keep the list order if ports are equal."""
+    best = min(ports, key=lambda p: (not p["up"], not p["gateway"]), default=None)
+    return best["name"] if best else None
+
+
 def _iw(*args: str) -> str:
     env = os.environ | {"LC_ALL": "C"}
     try:
@@ -135,6 +148,46 @@ def link_info(iface: str) -> dict:
     }
 
 
+TRAFFIC = ("rx_packets", "tx_packets", "rx_bytes", "tx_bytes")
+
+
+def traffic(iface: str) -> dict:
+    return {name: int(_read(SYS_NET / iface / "statistics" / name) or 0) for name in TRAFFIC}
+
+
+def _dns_servers() -> list[str]:
+    return re.findall(r"^nameserver\s+(\S+)", _read(Path("/etc/resolv.conf")), re.MULTILINE)
+
+
+def details(iface: str) -> list[str]:
+    """Return lines for the log that describe the port and its connection."""
+    base = SYS_NET / iface
+    info = link_info(iface)
+    driver = base / "device" / "driver"
+    speed = f"{info['speed']} Mb/s {info['duplex']} duplex" if info["up"] and info["speed"] else "-"
+    lines = [
+        f"port: {iface}, {port_kind(iface)}, driver {driver.resolve().name if driver.exists() else '?'}",
+        f"link: {'up' if info['up'] else 'down'}, speed {speed}, MTU {_read(base / 'mtu') or '?'}",
+        f"ip: {info['ip'] or '-'}, gateway {info['gateway'] or '-'}, MAC {info['mac']}",
+        f"dns (system): {', '.join(_dns_servers()) or '-'}",
+    ]
+    if is_wireless(iface) and (wifi := wifi_info(iface)):
+        lines.append(f"wifi: {wifi['ssid']}, AP {wifi['bssid']}, {wifi['freq']} MHz, "
+                     f"{wifi['signal']} dBm, rx {wifi['rx_rate']} / tx {wifi['tx_rate']} Mb/s")
+    return lines
+
+
+def neighbours(iface: str) -> list[str]:
+    """Return the address and MAC of each neighbour that the kernel knows on this port."""
+    known = [n for n in _ip_json("-4", "neigh", "show", "dev", iface) if "lladdr" in n]
+    known.sort(key=lambda n: ipaddress.ip_address(n["dst"]))
+    return [f"{n['dst']}: MAC {n['lladdr']}" for n in known]
+
+
+def ports(names: list[str]) -> list[dict]:
+    return [{"name": n, "kind": port_kind(n), **link_info(n)} for n in names]
+
+
 def counters(iface: str) -> dict:
     stats = SYS_NET / iface / "statistics"
     result = {name: int(_read(stats / name) or 0) for name in COUNTERS}
@@ -143,6 +196,17 @@ def counters(iface: str) -> dict:
         station = parse_station(_iw(iface, "station", "dump"))
         result |= {k: station[k] for k in ("tx_failed", "beacon_loss")}
     return result
+
+
+def counter_increase(before: dict, after: dict) -> tuple[dict, int]:
+    """Return the fault counters that increased, and the number of dropped packets.
+
+    rx_dropped is not a fault: Linux also counts frames that it ignores on purpose,
+    for example an unknown protocol in a broadcast. It increases on a good network.
+    """
+    new = {k: after[k] - before.get(k, 0) for k in after if after[k] > before.get(k, 0)}
+    dropped = new.pop("rx_dropped", 0)
+    return new, dropped
 
 
 def parse_ping(text: str) -> dict | None:
